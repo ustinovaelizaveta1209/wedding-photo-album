@@ -4,6 +4,7 @@ import { copyToDisk, diskPath, uploadToDisk } from "./disk.mjs";
 const env = Deno.env;
 const db = createClient(env.get("SUPABASE_URL")!, env.get("SUPABASE_SERVICE_ROLE_KEY")!);
 const bucket = db.storage.from("wedding");
+const incoming = db.storage.from("wedding-incoming");
 const diskToken = env.get("YANDEX_DISK_TOKEN");
 const organizer = env.get("ORGANIZER_USER_ID");
 const photoFormats = new Set(["jpg", "png", "webp", "heic", "heif"]);
@@ -25,29 +26,40 @@ function isImage(data: ArrayBuffer, ext: string) {
     /heic|heix|heim|heis|hevc|hevx|mif1|msf1/.test(ascii(8, 64));
 }
 
-async function signed(path: string) {
-  return checked(await bucket.createSignedUrl(path, 300))!.signedUrl;
+async function signed(path: string, from = bucket) {
+  return checked(await from.createSignedUrl(path, 300))!.signedUrl;
+}
+
+async function purgeCopied() {
+  const copied = checked(await db.from("photos").select("id,ext")
+    .eq("transient",true).eq("backup","copied").eq("purged",false).limit(30))!;
+  for (const row of copied) {
+    checked(await incoming.remove([`${row.id}.${row.ext}`]));
+    checked(await db.from("photos").update({purged:true}).eq("id",row.id));
+  }
 }
 
 async function purgeDeleted() {
   const cutoff = new Date(Date.now() - 3 * 3600 * 1000).toISOString();
-  const deleted = checked(await db.from("photos").select("id,ext").eq("state","deleted")
+  const deleted = checked(await db.from("photos").select("id,ext,transient").eq("state","deleted")
     .eq("purged",false).lt("created_at",cutoff).limit(100))!;
   for (const row of deleted) {
-    checked(await bucket.remove([`original/${row.id}.${row.ext}`,`preview/${row.id}.jpg`]));
+    if (row.transient) checked(await incoming.remove([`${row.id}.${row.ext}`]));
+    else checked(await bucket.remove([`original/${row.id}.${row.ext}`,`preview/${row.id}.jpg`]));
     checked(await db.from("photos").update({purged:true}).eq("id",row.id).eq("state","deleted"));
   }
 }
 
 async function removeExpiredUploads() {
   const cutoff = new Date(Date.now() - 3 * 3600 * 1000).toISOString();
-  const expired = checked(await db.from("photos").select("id,ext")
+  const expired = checked(await db.from("photos").select("id,ext,transient")
     .in("state",["pending","rejected"]).is("disk_sha256",null).lt("created_at",cutoff).limit(100))!;
   for (const row of expired) {
     const changed = checked(await db.from("photos").update({state:"rejected"})
       .in("state",["pending","rejected"]).eq("id",row.id).select("id"));
     if (!changed?.length) continue;
-    checked(await bucket.remove([`original/${row.id}.${row.ext}`,`preview/${row.id}.jpg`]));
+    if (row.transient) checked(await incoming.remove([`${row.id}.${row.ext}`]));
+    else checked(await bucket.remove([`original/${row.id}.${row.ext}`,`preview/${row.id}.jpg`]));
     checked(await db.from("photos").delete().eq("id",row.id).eq("state","rejected"));
   }
 }
@@ -60,7 +72,9 @@ async function backUp(folder: string) {
   let patch: Record<string, unknown> = { disk_path: path, lease: null };
   try {
     checked(await db.from("photos").update({ disk_path: path }).eq("id",row.id).eq("lease",row.lease));
-    await copyToDisk({ token: diskToken, path, source: await signed(`original/${row.id}.${row.ext}`) });
+    const filename = `${row.id}.${row.ext}`;
+    const source = row.transient ? await signed(filename,incoming) : await signed(`original/${filename}`);
+    await copyToDisk({ token: diskToken, path, source });
     patch.backup = "copied";
   } catch {
     patch.backup = row.attempts >= 8 ? "failed" : "waiting";
@@ -166,6 +180,7 @@ Deno.serve(async (req) => {
     if (input.action === "backup") {
       const secret = env.get("BACKUP_WORKER_SECRET");
       if (!secret || req.headers.get("authorization") !== `Bearer ${secret}`) return json({}, 403);
+      await purgeCopied();
       await removeExpiredUploads();
       await purgeDeleted();
       return json(await backUp(disk_folder));
@@ -177,12 +192,70 @@ Deno.serve(async (req) => {
         color: album.color, cover: album.cover, accepting: album.accepting, diskMode: true, diskReady: Boolean(diskToken), gallery: false, photos: [] });
     }
 
+    if (input.action === "upload-status") {
+      if (!guest) return json({},403);
+      const ids = Array.isArray(input.ids) ? input.ids.filter((id: unknown) =>
+        typeof id === "string" && uuid.test(id)).slice(0,100) : [];
+      if (!ids.length) return json({items:[]});
+      const items = checked(await db.from("photos").select("id,backup")
+        .eq("guest_token",guest_token).eq("transient",true).in("id",ids));
+      return json({items});
+    }
+
+    if (input.action === "reserve-temporary" || input.action === "accept-temporary") {
+      if (!guest) return json({error:"Гостевая ссылка больше не действует"},403);
+      if (!diskToken) return json({error:"Яндекс Диск ожидает подключения"},503);
+      const {id,ext,name,bytes} = input;
+      if (typeof id !== "string" || !uuid.test(id)) return json({},400);
+      if (input.action === "reserve-temporary") {
+        if (!album.accepting) return json({error:"Приём файлов закрыт"},403);
+        if ((!photoFormats.has(ext) && !videoFormats.has(ext)) || typeof name !== "string" ||
+          !Number.isInteger(bytes) || bytes < 1 || bytes > (videoFormats.has(ext) ? 2 * maxPhotoBytes : maxPhotoBytes)) {
+          return json({error:"Размер или формат файла не поддерживается"},400);
+        }
+        const {data,error} = await db.rpc("reserve_temporary_media",{
+          p_id:id,p_token:guest_token,p_name:name.slice(0,200),p_ext:ext,p_bytes:bytes,
+        });
+        if (error || !data?.[0]) return json({error:"Очередь загрузки занята. Повторите через минуту."},409);
+        const row = data[0];
+        if (["hidden","approved"].includes(row.state)) return json({accepted:true,backup:row.backup});
+        if (row.state !== "pending" || Date.now() - new Date(row.created_at).getTime() > 45 * 60 * 1000) {
+          return json({error:"Срок попытки истёк. Выберите файл заново."},409);
+        }
+        const ticket = checked(await incoming.createSignedUploadUrl(`${id}.${ext}`))!;
+        return json(ticket);
+      }
+
+      const row = checked(await db.from("photos").select("*").eq("id",id)
+        .eq("guest_token",guest_token).eq("transient",true).maybeSingle());
+      if (!row) return json({},404);
+      if (["hidden","approved"].includes(row.state)) return json({accepted:true,backup:row.backup});
+      if (row.state !== "pending") return json({error:"Выберите файл заново"},409);
+      const filename = `${id}.${row.ext}`;
+      const {data:info,error} = await incoming.info(filename);
+      if (error || !info) return json({error:"Файл ещё загружается. Повторите попытку."},409);
+      const response = await fetch(await signed(filename,incoming),{headers:{Range:"bytes=0-63"}});
+      if (!response.ok) return json({error:"Не удалось проверить файл. Повторите попытку."},503);
+      const header = await response.arrayBuffer();
+      const valid = videoFormats.has(row.ext) ? isVideo(header) : isImage(header,row.ext);
+      if (info.size !== row.bytes || !valid) {
+        checked(await db.from("photos").update({state:"rejected"}).eq("id",id).eq("state","pending"));
+        return json({error:"Формат файла или его размер не соответствует заявленному"},400);
+      }
+      const updated = checked(await db.from("photos").update({state:"hidden"})
+        .eq("id",id).eq("state","pending").select("backup"));
+      if (updated?.length) return json({accepted:true,backup:updated[0].backup});
+      const latest = checked(await db.from("photos").select("state,backup").eq("id",id).single());
+      if (latest && ["hidden","approved"].includes(latest.state)) return json({accepted:true,backup:latest.backup});
+      return json({error:"Повторите попытку загрузки"},409);
+    }
+
     if (input.action === "reserve") return json({error:"Обновите страницу для загрузки на Яндекс Диск"},409);
     if (input.action === "finish") {
       if (!guest || !album.accepting) return json({error:"Приём фотографий закрыт"},403);
       const { id } = input;
       if (!uuid.test(id)) return json({},400);
-      const row = checked(await db.from("photos").select("*").eq("id",id).eq("guest_token",guest_token).is("disk_sha256",null).maybeSingle());
+      const row = checked(await db.from("photos").select("*").eq("id",id).eq("guest_token",guest_token).is("disk_sha256",null).eq("transient",false).maybeSingle());
       if (!row) return json({},404);
       if (["hidden","approved"].includes(row.state)) return json({done:true});
       if (row.state !== "pending") return json({},409);
@@ -211,11 +284,11 @@ Deno.serve(async (req) => {
     if (!organizer || user?.id !== organizer) return json({error:"Доступ закрыт"},403);
 
     if (input.action === "admin") {
-      const rows = checked(await db.from("photos").select("id,name,ext,bytes,state,preview,backup,created_at,disk_sha256")
+      const rows = checked(await db.from("photos").select("id,name,ext,bytes,state,preview,backup,created_at,disk_sha256,transient")
         .in("state",["hidden","approved","deleted"]).order("created_at",{ascending:false})
         .range(input.offset || 0,(input.offset || 0) + 99))!;
       return json({settings:{...album,guest_token,disk_folder},connected:Boolean(diskToken),photos:
-        await Promise.all(rows.map(async ({disk_sha256, ...row}) => ({...row,diskOnly:Boolean(disk_sha256),url: row.preview && row.state !== "deleted" ?
+        await Promise.all(rows.map(async ({disk_sha256, transient, ...row}) => ({...row,diskOnly:Boolean(disk_sha256 || transient),url: row.preview && row.state !== "deleted" ?
           await signed(`preview/${row.id}.jpg`) : null})))});
     }
     if (input.action === "settings") {
@@ -241,7 +314,7 @@ Deno.serve(async (req) => {
       const row = checked(await db.from("photos").select("*").eq("id",input.id).in("state",["hidden","approved"]).single())!;
       const path = `original/${row.id}.${row.ext}`;
       if (input.action === "original") {
-        if (row.disk_sha256) return json({error:"Оригинал доступен в папке на Яндекс Диске"},409);
+        if (row.disk_sha256 || row.transient) return json({error:"Оригинал доступен в папке на Яндекс Диске"},409);
         return json({url:await signed(path)});
       }
       if (!["hidden","approved","deleted"].includes(input.state)) return json({},400);
@@ -250,7 +323,7 @@ Deno.serve(async (req) => {
           backup:row.backup === "copied" ? "copied" : "missing"})
           .eq("id",row.id).eq("backup",row.backup).neq("backup","copying").select("id"));
         if (!changed?.length) return json({error:"Идёт резервное копирование. Повторите позже."},409);
-        if (!row.disk_sha256) checked(await bucket.remove([path,`preview/${row.id}.jpg`]));
+        if (!row.disk_sha256 && !row.transient) checked(await bucket.remove([path,`preview/${row.id}.jpg`]));
       } else {
         checked(await db.from("photos").update({state:input.state}).eq("id",row.id).in("state",["hidden","approved"]));
       }

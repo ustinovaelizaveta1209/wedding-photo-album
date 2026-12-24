@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { createClient } from '@supabase/supabase-js';
 import QRCode from 'qrcode';
 import { Zip, ZipPassThrough } from 'fflate';
+import { Upload } from 'tus-js-client';
 import './style.css';
 
 const endpoint = import.meta.env.VITE_SUPABASE_URL;
@@ -32,11 +33,13 @@ type Settings = { names: string; day: string | null; welcome: string; color: str
   guest_token: string; quota: number };
 type GuestData = Settings & { diskReady: boolean };
 type AdminData = { settings: Settings; photos: Photo[]; connected: boolean };
-type Job = { id: string; file: File; kind: 'photo' | 'video'; state: string; retry?: boolean };
+type Job = { id: string; file: File; kind: 'photo' | 'video'; state: string; retry?: boolean; waiting?: boolean };
 
 const message = (error: unknown) => error instanceof Error ? error.message : 'Операция недоступна';
 
-async function uploadToAlbum(job: Job) {
+type UploadResult = { accepted?: boolean; backup?: string; path?: string; token?: string };
+
+async function uploadToAlbum(job: Job, onProgress: (percent: number) => void) {
   const {id,file} = job;
   const extension = (file.name.split('.').pop() ?? '').toLowerCase().replace(/^jpeg$/, 'jpg');
   const video = job.kind === 'video';
@@ -47,18 +50,42 @@ async function uploadToAlbum(job: Job) {
   if (file.size < 1 || file.size > limit * 1024 * 1024) {
     throw new Error(`Размер файла должен быть до ${limit} МиБ`);
   }
-  const response = await fetch(`${endpoint}/functions/v1/album?upload=disk`, {
-    method:'POST',
-    headers:{
-      apikey:key, 'Content-Type':'application/octet-stream',
-      'X-Wedding-Token':token ?? '',
-      'X-Photo-Id':id, 'X-Photo-Name':encodeURIComponent(file.name),
-      'X-Photo-Extension':extension,
-    },
-    body:file,
+  const ticket = await api<UploadResult>('reserve-temporary',{
+    id,ext:extension,name:file.name,bytes:file.size,
   });
-  const result = await response.json().catch(() => ({}));
-  if (!response.ok || !result.done) throw new Error(result.error ?? 'Не удалось отправить файл');
+  if (ticket.accepted) return ticket;
+  if (!ticket.path || !ticket.token) throw new Error('Не удалось подготовить загрузку');
+
+  const storageURL = new URL(endpoint);
+  if (/^[a-z0-9]+\.supabase\.co$/.test(storageURL.hostname)) {
+    storageURL.hostname = storageURL.hostname.replace('.supabase.co','.storage.supabase.co');
+  }
+  try {
+    await new Promise<void>((resolve,reject) => {
+      const transfer = new Upload(file,{
+        endpoint:new URL('/storage/v1/upload/resumable/sign',storageURL).href,
+        headers:{'x-signature':ticket.token!},
+        metadata:{bucketName:'wedding-incoming',objectName:ticket.path!,
+          contentType:file.type || 'application/octet-stream'},
+        fingerprint:async () => `wedding-upload:${endpoint}:${id}`,
+        chunkSize:6*1024*1024,
+        retryDelays:[0,1000,3000,6000,12000],
+        removeFingerprintOnSuccess:true,
+        onProgress:(sent,total) => {if (total) onProgress(Math.min(99,Math.floor(100*sent/total)));},
+        onSuccess:() => resolve(),
+        onError:reject,
+      });
+      transfer.findPreviousUploads().then(previous => {
+        if (previous[0]) transfer.resumeFromPreviousUpload(previous[0]);
+        transfer.start();
+      }).catch(reject);
+    });
+  } catch {
+    // The final response can be lost after storage has already saved the file.
+    try { return await api<UploadResult>('accept-temporary',{id}); }
+    catch { throw new Error('Связь прервалась. Нажмите «Повторить», чтобы продолжить загрузку.'); }
+  }
+  return api<UploadResult>('accept-temporary',{id});
 }
 
 function Guest() {
@@ -80,17 +107,43 @@ function Guest() {
     const timer = setInterval(refresh, 15000);
     return () => { alive = false; clearInterval(timer); };
   }, []);
-  const update = (id: string, state: string, retry = false) =>
-    setJobs(current => current.map(job => job.id === id ? {...job,state,retry} : job));
+  const pending = jobs.filter(job=>job.waiting).map(job=>job.id).join(',');
+  useEffect(() => {
+    if (!pending) return;
+    let active = true;
+    async function refreshTransfers() {
+      try {
+        const {items} = await api<{items:{id:string;backup:string}[]}>('upload-status',{ids:pending.split(',')});
+        if (!active) return;
+        const statuses = new Map(items.map(item=>[item.id,item.backup]));
+        setJobs(current=>current.map(job=>{
+          if (!job.waiting) return job;
+          const status = statuses.get(job.id);
+          if (status === 'copied') return {...job,waiting:false,state:job.kind === 'video' ? 'Видео отправлено' : 'Фото отправлено'};
+          if (status === 'failed') return {...job,waiting:false,state:'Файл принят. Организатор может повторить отправку на Диск.'};
+          return job;
+        }));
+      } catch { /* The transfer continues on the server while the connection recovers. */ }
+    }
+    void refreshTransfers();
+    const timer = setInterval(refreshTransfers,4000);
+    return () => {active=false;clearInterval(timer);};
+  },[pending]);
+
+  const update = (id: string, state: string, retry = false, waiting = false) =>
+    setJobs(current => current.map(job => job.id === id ? {...job,state,retry,waiting} : job));
 
   async function send(batch: Job[]) {
     setBusy(true);
     for (const job of batch) {
       try {
         update(job.id, job.kind === 'video' ? 'Отправляем видео…' : 'Отправляем фото…');
-        await uploadToAlbum(job);
-        update(job.id,job.kind === 'video' ? 'Видео отправлено' : 'Фото отправлено');
-      } catch (e) { update(job.id,message(e),true); }
+        const result = await uploadToAlbum(job,percent=>update(job.id,`Загружается · ${percent}%`));
+        if (result.backup === 'copied') update(job.id,job.kind === 'video' ? 'Видео отправлено' : 'Фото отправлено');
+        else update(job.id,'Файл принят. Отправляем на Яндекс Диск…',false,true);
+      } catch (e) {
+        update(job.id,e instanceof TypeError ? 'Связь прервалась. Повторите загрузку.' : message(e),true);
+      }
     }
     setBusy(false);
   }
