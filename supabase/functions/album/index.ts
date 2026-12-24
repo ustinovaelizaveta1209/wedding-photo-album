@@ -6,7 +6,8 @@ const db = createClient(env.get("SUPABASE_URL")!, env.get("SUPABASE_SERVICE_ROLE
 const bucket = db.storage.from("wedding");
 const diskToken = env.get("YANDEX_DISK_TOKEN");
 const organizer = env.get("ORGANIZER_USER_ID");
-const formats = new Set(["jpg", "png", "webp", "heic", "heif"]);
+const photoFormats = new Set(["jpg", "png", "webp", "heic", "heif"]);
+const videoFormats = new Set(["mp4", "mov"]);
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function checked<T>({ data, error }: {data: T; error: unknown}): T {
@@ -71,7 +72,15 @@ async function backUp(folder: string) {
 
 const maxPhotoBytes = 20 * 1024 * 1024;
 
-async function readOriginal(req: Request): Promise<ArrayBuffer | null> {
+function isVideo(data: ArrayBuffer) {
+  const header = new Uint8Array(data, 0, Math.min(20,data.byteLength));
+  const tag = String.fromCharCode(...header.slice(4,8));
+  const brand = String.fromCharCode(...header.slice(8,12));
+  return header.byteLength >= 16 && tag === "ftyp"
+    && /^(qt  |isom|iso[2-9]|mp4[12]|avc1|M4V |MSNV|dash)$/.test(brand);
+}
+
+async function readOriginal(req: Request, limit: number): Promise<ArrayBuffer | null> {
   const reader = req.body?.getReader();
   if (!reader) return null;
   const chunks: Uint8Array[] = [];
@@ -80,7 +89,7 @@ async function readOriginal(req: Request): Promise<ArrayBuffer | null> {
     const {value, done} = await reader.read();
     if (done) break;
     size += value.byteLength;
-    if (size > maxPhotoBytes) {
+    if (size > limit) {
       await reader.cancel();
       return null;
     }
@@ -118,13 +127,20 @@ Deno.serve(async (req) => {
       if (!diskToken) return json({error:"Яндекс Диск ожидает подключения"},503);
       const id = req.headers.get("x-photo-id") ?? "";
       const ext = req.headers.get("x-photo-extension") ?? "";
-      if (!uuid.test(id) || !formats.has(ext)) return json({error:"Формат файла не поддерживается"},400);
-      if (Number(req.headers.get("content-length")) > maxPhotoBytes) {
-        return json({error:"Файл больше 20 МиБ"},413);
+      const video = videoFormats.has(ext);
+      if (!uuid.test(id) || (!video && !photoFormats.has(ext))) {
+        return json({error:"Формат файла не поддерживается"},400);
       }
-      const bytes = await readOriginal(req);
-      if (bytes === null) return json({error:"Загрузите файл размером до 20 МиБ"},413);
-      if (!isImage(bytes,ext)) return json({error:"Содержимое файла не соответствует формату"},400);
+      const limit = video ? 40 * 1024 * 1024 : maxPhotoBytes;
+      const limitLabel = video ? "40 МиБ" : "20 МиБ";
+      if (Number(req.headers.get("content-length")) > limit) {
+        return json({error:`Файл больше ${limitLabel}`},413);
+      }
+      const bytes = await readOriginal(req,limit);
+      if (bytes === null) return json({error:`Загрузите файл размером до ${limitLabel}`},413);
+      if (!(video ? isVideo(bytes) : isImage(bytes,ext))) {
+        return json({error:"Содержимое файла не соответствует формату"},400);
+      }
       const name = decodeURIComponent(req.headers.get("x-photo-name") ?? "photo").slice(0,200);
       const hash = new Uint8Array(await crypto.subtle.digest("SHA-256",bytes));
       const sha256 = Array.from(hash, byte => byte.toString(16).padStart(2,"0")).join("");
@@ -141,7 +157,7 @@ Deno.serve(async (req) => {
         const reason = error instanceof Error ? error.message : "";
         console.error("Yandex Disk transfer failed",reason.startsWith("Disk ") ? reason : "network");
         return json({error:reason.endsWith("507") ? "На Яндекс Диске закончилось место" :
-          "Яндекс Диск не принял фото. Повторите загрузку."},503);
+          "Яндекс Диск не принял файл. Повторите загрузку."},503);
       }
       checked(await db.from("photos").update({state:"hidden",backup:"copied"}).eq("id",id).eq("state","pending"));
       return json({done:true});

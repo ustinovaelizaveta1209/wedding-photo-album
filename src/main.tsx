@@ -32,17 +32,21 @@ type Settings = { names: string; day: string | null; welcome: string; color: str
   guest_token: string; quota: number };
 type GuestData = Settings & { diskReady: boolean };
 type AdminData = { settings: Settings; photos: Photo[]; connected: boolean };
-type Job = { id: string; file: File; state: string; retry?: boolean };
+type Job = { id: string; file: File; kind: 'photo' | 'video'; state: string; retry?: boolean };
 
 const message = (error: unknown) => error instanceof Error ? error.message : 'Операция недоступна';
 
 async function uploadToAlbum(job: Job) {
   const {id,file} = job;
   const extension = (file.name.split('.').pop() ?? '').toLowerCase().replace(/^jpeg$/, 'jpg');
-  if (!['jpg','png','webp','heic','heif'].includes(extension)) {
-    throw new Error('Выберите фото в формате JPEG, PNG, WebP или HEIC');
+  const video = job.kind === 'video';
+  const formats = video ? ['mp4','mov'] : ['jpg','png','webp','heic','heif'];
+  if (!formats.includes(extension)) throw new Error(video ?
+    'Выберите видео в формате MP4 или MOV' : 'Выберите фото в формате JPEG, PNG, WebP или HEIC');
+  const limit = video ? 40 : 20;
+  if (file.size < 1 || file.size > limit * 1024 * 1024) {
+    throw new Error(`Размер файла должен быть до ${limit} МиБ`);
   }
-  if (file.size < 1 || file.size > 20 * 1024 * 1024) throw new Error('Размер файла должен быть до 20 МиБ');
   const response = await fetch(`${endpoint}/functions/v1/album?upload=disk`, {
     method:'POST',
     headers:{
@@ -54,7 +58,7 @@ async function uploadToAlbum(job: Job) {
     body:file,
   });
   const result = await response.json().catch(() => ({}));
-  if (!response.ok || !result.done) throw new Error(result.error ?? 'Не удалось отправить фото');
+  if (!response.ok || !result.done) throw new Error(result.error ?? 'Не удалось отправить файл');
 }
 
 function Guest() {
@@ -83,16 +87,16 @@ function Guest() {
     setBusy(true);
     for (const job of batch) {
       try {
-        update(job.id, 'Отправляем фото…');
+        update(job.id, job.kind === 'video' ? 'Отправляем видео…' : 'Отправляем фото…');
         await uploadToAlbum(job);
-        update(job.id,'Фото отправлено');
+        update(job.id,job.kind === 'video' ? 'Видео отправлено' : 'Фото отправлено');
       } catch (e) { update(job.id,message(e),true); }
     }
     setBusy(false);
   }
-  function select(files: FileList | null) {
+  function select(files: FileList | null, kind: Job['kind'] = 'photo') {
     if (!files?.length) return;
-    const batch = Array.from(files, file => ({ id:crypto.randomUUID(), file, state:'В очереди' }));
+    const batch = Array.from(files, file => ({ id:crypto.randomUUID(), file, kind, state:'В очереди' }));
     setJobs(current => [...current,...batch]);
     void send(batch);
   }
@@ -112,6 +116,9 @@ function Guest() {
       <label className="button secondary">Загрузить из галереи<input type="file"
         accept="image/*,.heic,.heif" multiple disabled={busy}
         onChange={e => {select(e.target.files);e.target.value='';}} /></label>
+      <label className="button secondary">Загрузить видео<input type="file"
+        accept="video/mp4,video/quicktime,.mp4,.mov" multiple disabled={busy}
+        onChange={e => {select(e.target.files,'video');e.target.value='';}} /></label>
     </section> : <p>{album.accepting ? "Альбом готовится к приёму фотографий." : "Приём фотографий приостановлен."}</p>}
     {!!jobs.length && <ul aria-live="polite">{jobs.map(job =>
       <li key={job.id}>{job.file.name} · {job.state}{job.retry && canSend &&
