@@ -13,6 +13,10 @@ const hashParams = new URLSearchParams(location.hash.slice(1));
 const token = hashParams.get('album');
 const adminPath = location.hash === '#admin';
 
+class ApiError extends Error {
+  constructor(message: string, readonly status: number) { super(message); }
+}
+
 async function api<T>(action: string, values: object = {}, signal?: AbortSignal): Promise<T> {
   const session = adminPath ? (await supabase!.auth.getSession()).data.session : null;
   const response = await fetch(`${endpoint}/functions/v1/album`, {
@@ -23,7 +27,7 @@ async function api<T>(action: string, values: object = {}, signal?: AbortSignal)
     signal,
   });
   const result = await response.json();
-  if (!response.ok) throw new Error(result.error ?? 'Операция недоступна');
+  if (!response.ok) throw new ApiError(result.error ?? 'Операция недоступна',response.status);
   return result;
 }
 
@@ -38,7 +42,59 @@ type Job = { id: string; file: File; kind: 'photo' | 'video'; state: string; ret
 
 const message = (error: unknown) => error instanceof Error ? error.message : 'Операция недоступна';
 
-type UploadResult = { accepted?: boolean; backup?: string; path?: string; token?: string };
+type UploadResult = { accepted?: boolean; backup?: string; path?: string; token?: string; signedUrl?: string };
+
+function uploadSmallFile(signedUrl: string, file: File, onProgress: (percent: number) => void) {
+  return new Promise<void>((resolve,reject) => {
+    const xhr = new XMLHttpRequest();
+    const form = new FormData();
+    form.append('cacheControl','0');
+    form.append('',file);
+    let timer: ReturnType<typeof setTimeout>;
+    function resetDeadline() {
+      clearTimeout(timer);
+      timer = setTimeout(()=>xhr.abort(),30000);
+    }
+    xhr.open('PUT',signedUrl);
+    xhr.upload.addEventListener('progress',event=>{
+      resetDeadline();
+      if (event.lengthComputable) onProgress(Math.min(99,Math.floor(100*event.loaded/event.total)));
+    });
+    xhr.addEventListener('loadend',()=>{
+      clearTimeout(timer);
+      if (xhr.status >= 200 && xhr.status < 300) resolve();
+      else reject(new Error('Не удалось передать файл с телефона'));
+    });
+    resetDeadline();
+    xhr.send(form);
+  });
+}
+
+function uploadResumable(path: string, signature: string, job: Job, onProgress: (percent: number) => void) {
+  const storageURL = new URL(endpoint);
+  if (/^[a-z0-9]+\.supabase\.co$/.test(storageURL.hostname)) {
+    storageURL.hostname = storageURL.hostname.replace('.supabase.co','.storage.supabase.co');
+  }
+  return new Promise<void>((resolve,reject) => {
+    const transfer = new Upload(job.file,{
+      endpoint:new URL('/storage/v1/upload/resumable/sign',storageURL).href,
+      headers:{'x-signature':signature},
+      metadata:{bucketName:'wedding-incoming',objectName:path,
+        contentType:job.file.type || 'application/octet-stream'},
+      fingerprint:async () => `wedding-upload:${endpoint}:${job.id}`,
+      chunkSize:6*1024*1024,
+      retryDelays:[0,1000,3000,6000,12000],
+      removeFingerprintOnSuccess:true,
+      onProgress:(sent,total) => {if (total) onProgress(Math.min(99,Math.floor(100*sent/total)));},
+      onSuccess:() => resolve(),
+      onError:reject,
+    });
+    transfer.findPreviousUploads().then(previous => {
+      if (previous[0]) transfer.resumeFromPreviousUpload(previous[0]);
+      transfer.start();
+    }).catch(reject);
+  });
+}
 
 async function uploadToAlbum(job: Job, onProgress: (percent: number) => void) {
   const {id,file} = job;
@@ -51,42 +107,55 @@ async function uploadToAlbum(job: Job, onProgress: (percent: number) => void) {
   if (file.size < 1 || file.size > limit * 1024 * 1024) {
     throw new Error(`Размер файла должен быть до ${limit} МиБ`);
   }
+  const accept = () => api<UploadResult>('accept-temporary',{id},AbortSignal.timeout(12000));
+  async function checkSaved() {
+    try { return await accept(); }
+    catch (error) {
+      if (error instanceof ApiError && [404,409].includes(error.status)) return undefined;
+      throw error;
+    }
+  }
+
+  if (job.retry) {
+    const saved = await checkSaved();
+    if (saved?.accepted) return saved;
+  }
   const ticket = await api<UploadResult>('reserve-temporary',{
     id,ext:extension,name:file.name,bytes:file.size,
-  });
+  },AbortSignal.timeout(12000));
   if (ticket.accepted) return ticket;
   if (!ticket.path || !ticket.token) throw new Error('Не удалось подготовить загрузку');
 
-  const storageURL = new URL(endpoint);
-  if (/^[a-z0-9]+\.supabase\.co$/.test(storageURL.hostname)) {
-    storageURL.hostname = storageURL.hostname.replace('.supabase.co','.storage.supabase.co');
+  if (!job.retry && file.size <= 6_000_000 && ticket.signedUrl) {
+    try {
+      await uploadSmallFile(ticket.signedUrl,file,onProgress);
+    } catch {
+      const saved = await checkSaved();
+      if (saved?.accepted) return saved;
+      onProgress(0);
+      try { await uploadResumable(ticket.path,ticket.token,job,onProgress); }
+      catch {
+        const recovered = await checkSaved();
+        if (recovered?.accepted) return recovered;
+        throw new Error('Связь прервалась при отправке с телефона. Нажмите «Повторить».');
+      }
+    }
+  } else {
+    try { await uploadResumable(ticket.path,ticket.token,job,onProgress); }
+    catch {
+      const recovered = await checkSaved();
+      if (recovered?.accepted) return recovered;
+      throw new Error('Связь прервалась при отправке с телефона. Нажмите «Повторить».');
+    }
   }
-  try {
-    await new Promise<void>((resolve,reject) => {
-      const transfer = new Upload(file,{
-        endpoint:new URL('/storage/v1/upload/resumable/sign',storageURL).href,
-        headers:{'x-signature':ticket.token!},
-        metadata:{bucketName:'wedding-incoming',objectName:ticket.path!,
-          contentType:file.type || 'application/octet-stream'},
-        fingerprint:async () => `wedding-upload:${endpoint}:${id}`,
-        chunkSize:6*1024*1024,
-        retryDelays:[0,1000,3000,6000,12000],
-        removeFingerprintOnSuccess:true,
-        onProgress:(sent,total) => {if (total) onProgress(Math.min(99,Math.floor(100*sent/total)));},
-        onSuccess:() => resolve(),
-        onError:reject,
-      });
-      transfer.findPreviousUploads().then(previous => {
-        if (previous[0]) transfer.resumeFromPreviousUpload(previous[0]);
-        transfer.start();
-      }).catch(reject);
-    });
-  } catch {
-    // The final response can be lost after storage has already saved the file.
-    try { return await api<UploadResult>('accept-temporary',{id}); }
-    catch { throw new Error('Связь прервалась. Нажмите «Повторить», чтобы продолжить загрузку.'); }
-  }
-  return api<UploadResult>('accept-temporary',{id});
+  onProgress(99);
+  return accept();
+}
+
+function diskTransferStatus(kind: Job['kind'], percent: number) {
+  const label = kind === 'video' ? 'видео' : 'фото';
+  return percent === 99 ? 'Яндекс Диск подтверждает сохранение · 99%' :
+    `Файл принят. Отправляем ${label} на Яндекс Диск · ${percent}%`;
 }
 
 function Guest() {
@@ -101,7 +170,7 @@ function Guest() {
         const data = await api<GuestData>('guest');
         if (alive) { setAlbum(data); setError(''); }
       } catch (e) {
-        if (alive) { setAlbum(undefined); setError(message(e)); }
+        if (alive) setError(e instanceof TypeError ? 'Проверяем связь с сайтом…' : message(e));
       }
     }
     void refresh();
@@ -131,9 +200,7 @@ function Guest() {
           if (status?.backup === 'failed') return {...job,waiting:false,state:'Файл принят. Организатор может повторить отправку на Диск.'};
           if (!status) return job;
           const percent = status.backup === 'copying' ? (status.disk_progress ?? 0) : 0;
-          const state = percent === 99 ? 'Яндекс Диск подтверждает сохранение · 99%' :
-            `Файл принят. Отправляем на Яндекс Диск · ${percent}%`;
-          return {...job,state};
+          return {...job,state:diskTransferStatus(job.kind,percent)};
         }));
       } catch { /* The transfer continues on the server while the connection recovers. */ }
       finally { checking = false; }
@@ -157,12 +224,14 @@ function Guest() {
     setBusy(true);
     for (const job of batch) {
       try {
-        update(job.id, job.kind === 'video' ? 'Отправляем видео…' : 'Отправляем фото…');
-        const result = await uploadToAlbum(job,percent=>update(job.id,`Загружается · ${percent}%`));
+        const label = job.kind === 'video' ? 'видео' : 'фото';
+        const showProgress = (percent: number) => update(job.id,`Отправляем ${label} · ${percent}%`);
+        showProgress(0);
+        const result = await uploadToAlbum(job,showProgress);
         if (result.backup === 'copied') update(job.id,'Файл загружен на Яндекс Диск · 100%');
-        else update(job.id,'Файл принят. Отправляем на Яндекс Диск · 0%',false,true);
+        else update(job.id,diskTransferStatus(job.kind,0),false,true);
       } catch (e) {
-        update(job.id,e instanceof TypeError ? 'Связь прервалась. Повторите загрузку.' : message(e),true);
+        update(job.id,e instanceof TypeError || (e instanceof DOMException && e.name === 'TimeoutError') ? 'Не удалось связаться с сервером. Нажмите «Повторить».' : message(e),true);
       }
     }
     setBusy(false);
@@ -193,6 +262,7 @@ function Guest() {
         accept="video/mp4,video/quicktime,.mp4,.mov" multiple disabled={busy}
         onChange={e => {select(e.target.files,'video');e.target.value='';}} /></label>
     </section> : <p>{album.accepting ? "Альбом готовится к приёму фотографий." : "Приём фотографий приостановлен."}</p>}
+    {error && <p role="status">{error}</p>}
     {!!jobs.length && <ul aria-live="polite">{jobs.map(job =>
       <li key={job.id}>{job.file.name} · {job.state}{job.retry && canSend &&
         <button disabled={busy} onClick={() => void send([job])}>Повторить</button>}</li>)}</ul>}
