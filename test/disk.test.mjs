@@ -1,0 +1,45 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { copyToDisk, diskPath } from '../supabase/functions/album/disk.mjs';
+
+test('copies exactly the original bytes into a stable, photo-specific path', async () => {
+  const original = Uint8Array.of(255,216,255,1,2,3,255,217);
+  const copies = new Map();
+  let activePath;
+  const path = diskPath('Наша свадьба','id-1','jpg');
+  const hash = data => createHash('sha256').update(data).digest('hex');
+  const request = async (url, options) => {
+    if (url instanceof URL) {
+      assert.equal(options.headers.Authorization,'OAuth test-token');
+      assert.equal(url.searchParams.get('overwrite'),'true');
+      activePath = url.searchParams.get('path');
+      return Response.json({href:'https://upload.example/file'});
+    }
+    if (url === 'https://storage.example/file') return new Response(original);
+    assert.equal(options.method,'PUT');
+    assert.equal(options.headers,undefined);
+    copies.set(activePath,hash(new Uint8Array(await options.body.arrayBuffer())));
+    return new Response(null,{status:201});
+  };
+  const transfer = photoPath => copyToDisk({token:'test-token',path:photoPath,source:'https://storage.example/file',request});
+  await transfer(path);
+  await transfer(path);
+  assert.equal(copies.size,1);
+  assert.equal(copies.get(path),hash(original));
+  await transfer(diskPath('Наша свадьба','id-2','jpg'));
+  assert.equal(copies.size,2);
+});
+
+test('failed transfer can be repeated after a temporary error', async () => {
+  let failed = false;
+  const request = async url => {
+    if (url instanceof URL) return Response.json({href:'https://upload.example/file'});
+    if (url.includes('storage')) return new Response('original');
+    if (!failed) { failed = true; return new Response(null,{status:503}); }
+    return new Response(null,{status:201});
+  };
+  const options = {token:'test-token',path:diskPath('Wedding','id','heic'),source:'https://storage.example/file',request};
+  await assert.rejects(copyToDisk(options),/503/);
+  await copyToDisk(options);
+});

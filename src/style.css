@@ -1,0 +1,36 @@
+:root{font-family:system-ui,sans-serif;color:#302526;background:#fbf5ef;--accent:#713e49}
+*{box-sizing:border-box}
+body{margin:0}
+main{width:min(100%,42rem);margin:auto;padding:3rem 1.25rem}
+main.admin{width:min(100%,64rem)}
+header{text-align:center;padding:1rem 0 2rem}
+h1,h2{font-family:Georgia,serif;font-weight:400;line-height:1.04}
+h1{font-size:clamp(2.4rem,9vw,4.7rem);margin:.35em 0}
+h2{font-size:1.8rem}
+p{line-height:1.5}
+section{margin-bottom:2rem}
+.cover{width:100%;max-height:23rem;object-fit:cover;border-radius:1rem}
+.actions{display:flex;flex-wrap:wrap;gap:.65rem}
+header+.actions>*{flex:1}
+button,.button{font:inherit;text-decoration:none;background:var(--accent);color:white;border:1px solid var(--accent);border-radius:.65rem;padding:.75rem 1rem;cursor:pointer;text-align:center;position:relative}
+.secondary{color:var(--accent);background:transparent}
+button:disabled,.button:has(:disabled){opacity:.55;cursor:default}
+.button:has(input){display:grid;place-items:center}
+.button input{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:inherit}
+.button:focus-within{outline:2px solid currentColor;outline-offset:3px}
+a{color:var(--accent)}
+form{display:grid;gap:.75rem;max-width:38rem}
+form label{display:grid;gap:.25rem}
+form .check{display:flex;align-items:center}
+input:not([type=checkbox],[type=file]),textarea{font:inherit;padding:.45rem;border:1px solid #a48d86;border-radius:.35rem;background:#fff}
+input[type=color]{height:2.5rem;width:4rem}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,9rem),1fr));gap:.75rem}
+.photo,.placeholder{width:100%;aspect-ratio:1;object-fit:cover;border-radius:.6rem}
+.placeholder{display:grid;place-items:center;background:#f0e2d9;text-align:center;padding:.5rem}
+.filename{overflow-wrap:anywhere}
+.photo-actions{display:flex;flex-wrap:wrap;gap:.25rem;margin-top:.5rem}
+.photo-actions button{padding:.35rem;font-size:.8rem}
+.qr{width:min(100%,16rem)}
+li{overflow-wrap:anywhere;margin:.4rem 0}
+li button{margin-left:.5rem}
+@media print{body{background:white}main>*:not(section:has(.print)),section:has(.print)>:not(.print){display:none!important}.print{text-align:center}}

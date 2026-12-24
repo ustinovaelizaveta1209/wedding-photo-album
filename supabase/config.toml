@@ -1,0 +1,7 @@
+project_id = "wedding-photo-album"
+
+[functions.album]
+verify_jwt = false
+
+[auth]
+enable_signup = false
