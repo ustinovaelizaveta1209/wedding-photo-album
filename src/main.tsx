@@ -96,6 +96,58 @@ function uploadResumable(path: string, signature: string, job: Job, onProgress: 
   });
 }
 
+const cameraChunkBytes = 512 * 1024;
+
+function sendCameraChunk(job: Job, index: number, chunk: Blob, onBytes: (sent: number) => void) {
+  return new Promise<void>((resolve,reject) => {
+    const xhr = new XMLHttpRequest();
+    const url = `${endpoint}/functions/v1/album?upload=camera-chunk&part=${index}`;
+    xhr.open('POST',url);
+    xhr.timeout = 20000;
+    xhr.setRequestHeader('apikey',key);
+    xhr.setRequestHeader('Content-Type','application/octet-stream');
+    xhr.setRequestHeader('X-Wedding-Token',token ?? '');
+    xhr.setRequestHeader('X-Photo-Id',job.id);
+    xhr.upload.addEventListener('progress',event=>onBytes(Math.min(event.loaded,chunk.size)));
+    xhr.addEventListener('loadend',()=>{
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve();
+        return;
+      }
+      const fallback = xhr.status ? 'Сервер не принял часть фото.' : 'Связь прервалась при отправке с телефона.';
+      let detail = fallback;
+      try { detail = JSON.parse(xhr.responseText).error || fallback; }
+      catch { /* Network responses can be empty or non-JSON. */ }
+      reject(new ApiError(detail,xhr.status));
+    });
+    xhr.send(chunk);
+  });
+}
+
+async function uploadCameraPhoto(job: Job, onProgress: (percent: number) => void) {
+  const {file,id} = job;
+  const {parts} = job.retry ? await api<{parts:number[]}>('camera-parts',{id},AbortSignal.timeout(20000)) : {parts:[]};
+  const saved = new Set(parts);
+  for (let offset=0,index=0;offset<file.size;offset+=cameraChunkBytes,index++) {
+    const end = Math.min(file.size,offset+cameraChunkBytes);
+    const update = (bytes: number) => onProgress(Math.min(99,Math.floor(100*bytes/file.size)));
+    if (!saved.has(index)) {
+      for (let attempt=0;;attempt++) {
+        try {
+          await sendCameraChunk(job,index,file.slice(offset,end),sent=>update(offset+sent));
+          break;
+        } catch (error) {
+          if (!(error instanceof ApiError) || (error.status > 0 && error.status < 500 && error.status !== 429)) throw error;
+          update(offset);
+          if (attempt === 2) throw new Error(`Отправляем фото · ${Math.floor(100*offset/file.size)}%. Связь прервалась. Нажмите «Повторить».`);
+          await new Promise(resolve=>setTimeout(resolve,750*(attempt+1)));
+        }
+      }
+    }
+    update(end);
+  }
+}
+
 async function uploadToAlbum(job: Job, onProgress: (percent: number) => void) {
   const {id,file} = job;
   const extension = (file.name.split('.').pop() ?? '').toLowerCase().replace(/^jpeg$/, 'jpg');
@@ -107,7 +159,7 @@ async function uploadToAlbum(job: Job, onProgress: (percent: number) => void) {
   if (file.size < 1 || file.size > limit * 1024 * 1024) {
     throw new Error(`Размер файла должен быть до ${limit} МиБ`);
   }
-  const accept = () => api<UploadResult>('accept-temporary',{id},AbortSignal.timeout(12000));
+  const accept = () => api<UploadResult>('accept-temporary',{id,camera:!video},AbortSignal.timeout(30000));
   async function checkSaved() {
     try { return await accept(); }
     catch (error) {
@@ -122,9 +174,13 @@ async function uploadToAlbum(job: Job, onProgress: (percent: number) => void) {
   }
   const ticket = await api<UploadResult>('reserve-temporary',{
     id,ext:extension,name:file.name,bytes:file.size,
-  },AbortSignal.timeout(12000));
+  },AbortSignal.timeout(20000));
   if (ticket.accepted) return ticket;
   if (!ticket.path || !ticket.token) throw new Error('Не удалось подготовить загрузку');
+  if (!video) {
+    await uploadCameraPhoto(job,onProgress);
+    return accept();
+  }
 
   if (!job.retry && file.size <= 6_000_000 && ticket.signedUrl) {
     try {
@@ -231,7 +287,8 @@ function Guest() {
         if (result.backup === 'copied') update(job.id,'Файл загружен на Яндекс Диск · 100%');
         else update(job.id,diskTransferStatus(job.kind,0),false,true);
       } catch (e) {
-        update(job.id,e instanceof TypeError || (e instanceof DOMException && e.name === 'TimeoutError') ? 'Не удалось связаться с сервером. Нажмите «Повторить».' : message(e),true);
+        update(job.id,e instanceof TypeError || (e instanceof DOMException && e.name === 'TimeoutError') ?
+          'Сервер не ответил при проверке загрузки. Нажмите «Повторить».' : message(e),true);
       }
     }
     setBusy(false);

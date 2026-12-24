@@ -30,10 +30,23 @@ async function signed(path: string, from = bucket) {
   return checked(await from.createSignedUrl(path, 300))!.signedUrl;
 }
 
+const cameraChunkBytes = 512 * 1024;
+
+function chunkPath(id: string, index: number) {
+  return `parts/${id}/${index}`;
+}
+
+async function clearChunks(id: string) {
+  const partFolder = `parts/${id}`;
+  const parts = checked(await incoming.list(partFolder,{limit:100}))!;
+  if (parts.length) checked(await incoming.remove(parts.map(part=>`${partFolder}/${part.name}`)));
+}
+
 async function purgeCopied() {
   const copied = checked(await db.from("photos").select("id,ext")
     .eq("transient",true).eq("backup","copied").eq("purged",false).limit(30))!;
   for (const row of copied) {
+    await clearChunks(row.id);
     checked(await incoming.remove([`${row.id}.${row.ext}`]));
     checked(await db.from("photos").update({purged:true}).eq("id",row.id));
   }
@@ -44,7 +57,10 @@ async function purgeDeleted() {
   const deleted = checked(await db.from("photos").select("id,ext,transient").eq("state","deleted")
     .eq("purged",false).lt("created_at",cutoff).limit(100))!;
   for (const row of deleted) {
-    if (row.transient) checked(await incoming.remove([`${row.id}.${row.ext}`]));
+    if (row.transient) {
+      await clearChunks(row.id);
+      checked(await incoming.remove([`${row.id}.${row.ext}`]));
+    }
     else checked(await bucket.remove([`original/${row.id}.${row.ext}`,`preview/${row.id}.jpg`]));
     checked(await db.from("photos").update({purged:true}).eq("id",row.id).eq("state","deleted"));
   }
@@ -58,7 +74,10 @@ async function removeExpiredUploads() {
     const changed = checked(await db.from("photos").update({state:"rejected"})
       .in("state",["pending","rejected"]).eq("id",row.id).select("id"));
     if (!changed?.length) continue;
-    if (row.transient) checked(await incoming.remove([`${row.id}.${row.ext}`]));
+    if (row.transient) {
+      await clearChunks(row.id);
+      checked(await incoming.remove([`${row.id}.${row.ext}`]));
+    }
     else checked(await bucket.remove([`original/${row.id}.${row.ext}`,`preview/${row.id}.jpg`]));
     checked(await db.from("photos").delete().eq("id",row.id).eq("state","rejected"));
   }
@@ -166,10 +185,39 @@ Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers });
   if (req.method !== "POST") return json({ error: "Метод недоступен" }, 405);
   try {
-    const isDiskUpload = new URL(req.url).searchParams.get("upload") === "disk";
-    const input = isDiskUpload ? null : await req.json();
+    const uploadMode = new URL(req.url).searchParams.get("upload");
+    const isDiskUpload = uploadMode === "disk";
+    const isCameraChunk = uploadMode === "camera-chunk";
+    const input = isDiskUpload || isCameraChunk ? null : await req.json();
     const settings = checked(await db.from("settings").select("*").single())!;
     const { guest_token, disk_folder, ...album } = settings;
+    if (isCameraChunk) {
+      if (req.headers.get("x-wedding-token") !== guest_token) {
+        return json({error:"Гостевая ссылка больше не действует"},403);
+      }
+      const id = req.headers.get("x-photo-id") ?? "";
+      const part = new URL(req.url).searchParams.get("part");
+      if (!uuid.test(id) || !part || !/^\d+$/.test(part)) return json({},400);
+      const index = Number(part);
+      const row = checked(await db.from("photos").select("ext,bytes,state,created_at")
+        .eq("id",id).eq("guest_token",guest_token).eq("transient",true).maybeSingle());
+      if (!row || row.state !== "pending" || !photoFormats.has(row.ext) ||
+          Date.now() - new Date(row.created_at).getTime() > 45 * 60 * 1000) {
+        return json({error:"Эта попытка загрузки закрыта. Выберите фото заново."},409);
+      }
+      const expected = Math.min(cameraChunkBytes,row.bytes - index * cameraChunkBytes);
+      if (expected <= 0) return json({},400);
+      const bytes = await readOriginal(req,expected);
+      if (!bytes || bytes.byteLength !== expected) return json({error:"Получена неполная часть фото"},400);
+      const path = chunkPath(id,index);
+      const {error} = await incoming.upload(path,bytes,{contentType:"application/octet-stream",upsert:false});
+      if (error) {
+        const {data:existing} = await incoming.info(path);
+        if (existing?.size !== expected) return json({error:"Часть фото не сохранена. Повторяем передачу."},503);
+      }
+      return json({saved:true});
+    }
+
     if (isDiskUpload) {
       if (req.headers.get("x-wedding-token") !== guest_token || !album.accepting) {
         return json({error:"Приём фотографий закрыт"},403);
@@ -240,7 +288,7 @@ Deno.serve(async (req) => {
       return json({items});
     }
 
-    if (input.action === "reserve-temporary" || input.action === "accept-temporary") {
+    if (["reserve-temporary","accept-temporary","camera-parts"].includes(input.action)) {
       if (!guest) return json({error:"Гостевая ссылка больше не действует"},403);
       if (!diskToken) return json({error:"Яндекс Диск ожидает подключения"},503);
       const {id,ext,name,bytes} = input;
@@ -270,6 +318,35 @@ Deno.serve(async (req) => {
       if (["hidden","approved"].includes(row.state)) return json({accepted:true,backup:row.backup});
       if (row.state !== "pending") return json({error:"Выберите файл заново"},409);
       const filename = `${id}.${row.ext}`;
+      const camera = input.camera === true || input.action === "camera-parts";
+      if (camera && !photoFormats.has(row.ext)) return json({},400);
+      if (input.action === "camera-parts") {
+        const parts = checked(await incoming.list(`parts/${id}`,{limit:100}))!;
+        return json({parts:parts.filter(part=>/^\d+$/.test(part.name)).map(part=>Number(part.name))});
+      }
+      if (camera) {
+        const existing = await incoming.info(filename);
+        if (existing.data?.size !== row.bytes) {
+          const content = new Uint8Array(row.bytes);
+          const count = Math.ceil(row.bytes / cameraChunkBytes);
+          for (let first = 0; first < count; first += 4) {
+            const downloads = await Promise.all(Array.from({length:Math.min(4,count-first)},(_,i)=>
+              incoming.download(chunkPath(id,first + i))));
+            for (const [i,download] of downloads.entries()) {
+              const offset = (first + i) * cameraChunkBytes;
+              if (download.error || download.data.size !== Math.min(cameraChunkBytes,row.bytes-offset)) {
+                return json({error:"Не все части фото получены. Нажмите «Повторить»."},409);
+              }
+              content.set(new Uint8Array(await download.data.arrayBuffer()),offset);
+            }
+          }
+          if (!isImage(content.buffer,row.ext)) return json({error:"Содержимое фото не соответствует формату"},400);
+          const saved = await incoming.upload(filename,content,{contentType:"application/octet-stream",upsert:false});
+          if (saved.error && (await incoming.info(filename)).data?.size !== row.bytes) {
+            return json({error:"Не удалось собрать фото. Нажмите «Повторить»."},503);
+          }
+        }
+      }
       const {data:info,error} = await incoming.info(filename);
       if (error || !info) return json({error:"Файл ещё загружается. Повторите попытку."},409);
       const response = await fetch(await signed(filename,incoming),{headers:{Range:"bytes=0-63"}});
