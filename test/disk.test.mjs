@@ -12,6 +12,7 @@ test('copies exactly the original bytes into a stable, photo-specific path', asy
   const request = async (url, options) => {
     if (url instanceof URL) {
       assert.equal(options.headers.Authorization,'OAuth test-token');
+      if (options.method === 'PUT') return new Response(null,{status:409});
       assert.equal(url.searchParams.get('overwrite'),'true');
       activePath = url.searchParams.get('path');
       return Response.json({href:'https://upload.example/file'});
@@ -34,6 +35,7 @@ test('copies exactly the original bytes into a stable, photo-specific path', asy
 test('failed transfer can be repeated after a temporary error', async () => {
   let failed = false;
   const request = async url => {
+    if (url instanceof URL && url.pathname.endsWith('/resources')) return new Response(null,{status:201});
     if (url instanceof URL) return Response.json({href:'https://upload.example/file'});
     if (url.includes('storage')) return new Response('original');
     if (!failed) { failed = true; return new Response(null,{status:503}); }
