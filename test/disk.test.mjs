@@ -45,3 +45,27 @@ test('failed transfer can be repeated after a temporary error', async () => {
   await assert.rejects(copyToDisk(options),/503/);
   await copyToDisk(options);
 });
+
+test('reports sent bytes and reserves 100 percent for the confirmed response', async () => {
+  const size = 180000;
+  const original = new Uint8Array(size).fill(17);
+  const reported = [];
+  let confirmed = false;
+  const request = async (url, options) => {
+    if (url instanceof URL && url.pathname.endsWith('/resources')) return new Response(null,{status:201});
+    if (url instanceof URL) return Response.json({href:'https://upload.example/file'});
+    if (url.includes('storage')) return new Response(original);
+    assert.equal(options.headers['Content-Length'],String(size));
+    const received = new Uint8Array(await new Response(options.body).arrayBuffer());
+    assert.deepEqual(received,original);
+    assert.equal(reported.at(-1),99);
+    assert.ok(reported.every(percent=>percent > 0 && percent < 100));
+    confirmed = true;
+    return new Response(null,{status:201});
+  };
+  await copyToDisk({token:'test-token',path:diskPath('Wedding','id','jpg'),
+    source:'https://storage.example/file',request,
+    onProgress:async percent => {assert.equal(confirmed,false);reported.push(percent);},
+  });
+  assert.equal(confirmed,true);
+});

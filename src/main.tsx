@@ -113,20 +113,22 @@ function Guest() {
     let active = true;
     async function refreshTransfers() {
       try {
-        const {items} = await api<{items:{id:string;backup:string}[]}>('upload-status',{ids:pending.split(',')});
+        const {items} = await api<{items:{id:string;backup:string;disk_progress:number}[]}>('upload-status',{ids:pending.split(',')});
         if (!active) return;
-        const statuses = new Map(items.map(item=>[item.id,item.backup]));
+        const statuses = new Map(items.map(item=>[item.id,item]));
         setJobs(current=>current.map(job=>{
           if (!job.waiting) return job;
           const status = statuses.get(job.id);
-          if (status === 'copied') return {...job,waiting:false,state:job.kind === 'video' ? 'Видео отправлено' : 'Фото отправлено'};
-          if (status === 'failed') return {...job,waiting:false,state:'Файл принят. Организатор может повторить отправку на Диск.'};
-          return job;
+          if (status?.backup === 'copied') return {...job,waiting:false,state:job.kind === 'video' ? 'Видео отправлено · 100%' : 'Фото отправлено · 100%'};
+          if (status?.backup === 'failed') return {...job,waiting:false,state:'Файл принят. Организатор может повторить отправку на Диск.'};
+          if (!status) return job;
+          const percent = status.backup === 'copying' ? (status.disk_progress ?? 0) : 0;
+          return {...job,state:`Файл принят. Отправляем на Яндекс Диск · ${percent}%`};
         }));
       } catch { /* The transfer continues on the server while the connection recovers. */ }
     }
     void refreshTransfers();
-    const timer = setInterval(refreshTransfers,4000);
+    const timer = setInterval(refreshTransfers,2000);
     return () => {active=false;clearInterval(timer);};
   },[pending]);
 
@@ -139,8 +141,8 @@ function Guest() {
       try {
         update(job.id, job.kind === 'video' ? 'Отправляем видео…' : 'Отправляем фото…');
         const result = await uploadToAlbum(job,percent=>update(job.id,`Загружается · ${percent}%`));
-        if (result.backup === 'copied') update(job.id,job.kind === 'video' ? 'Видео отправлено' : 'Фото отправлено');
-        else update(job.id,'Файл принят. Отправляем на Яндекс Диск…',false,true);
+        if (result.backup === 'copied') update(job.id,job.kind === 'video' ? 'Видео отправлено · 100%' : 'Фото отправлено · 100%');
+        else update(job.id,'Файл принят. Отправляем на Яндекс Диск · 0%',false,true);
       } catch (e) {
         update(job.id,e instanceof TypeError ? 'Связь прервалась. Повторите загрузку.' : message(e),true);
       }

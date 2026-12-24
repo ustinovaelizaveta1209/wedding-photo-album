@@ -71,13 +71,21 @@ async function backUp(folder: string) {
   const path = row.disk_path ?? diskPath(folder, row.id, row.ext);
   let patch: Record<string, unknown> = { disk_path: path, lease: null };
   try {
-    checked(await db.from("photos").update({ disk_path: path }).eq("id",row.id).eq("lease",row.lease));
+    checked(await db.from("photos").update({ disk_path: path, disk_progress: 0 }).eq("id",row.id).eq("lease",row.lease));
     const filename = `${row.id}.${row.ext}`;
     const source = row.transient ? await signed(filename,incoming) : await signed(`original/${filename}`);
-    await copyToDisk({ token: diskToken, path, source });
+    await copyToDisk({ token: diskToken, path, source, onProgress: row.transient ? async (percent: number) => {
+      try {
+        checked(await db.from("photos").update({disk_progress:percent}).eq("id",row.id).eq("lease",row.lease));
+      } catch {
+        console.warn("Could not update Disk transfer progress");
+      }
+    } : undefined });
     patch.backup = "copied";
+    patch.disk_progress = 100;
   } catch {
     patch.backup = row.attempts >= 8 ? "failed" : "waiting";
+    patch.disk_progress = 0;
     patch.retry_at = new Date(Date.now() + Math.min(3600, 15 * 2 ** row.attempts) * 1000).toISOString();
   }
   checked(await db.from("photos").update(patch).eq("id", row.id).eq("lease", row.lease));
@@ -197,7 +205,7 @@ Deno.serve(async (req) => {
       const ids = Array.isArray(input.ids) ? input.ids.filter((id: unknown) =>
         typeof id === "string" && uuid.test(id)).slice(0,100) : [];
       if (!ids.length) return json({items:[]});
-      const items = checked(await db.from("photos").select("id,backup")
+      const items = checked(await db.from("photos").select("id,backup,disk_progress")
         .eq("guest_token",guest_token).eq("transient",true).in("id",ids));
       return json({items});
     }
