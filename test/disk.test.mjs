@@ -69,3 +69,18 @@ test('reports sent bytes and reserves 100 percent for the confirmed response', a
   });
   assert.equal(confirmed,true);
 });
+
+test('checks a lost completion using the exact existing-file response', async () => {
+  const {diskFileExists} = await import('../supabase/functions/album/disk.mjs');
+  const path = diskPath('Wedding','unique','mp4');
+  const reply = (status,error) => Response.json({error},{status});
+  const probe = response => diskFileExists({token:'test-token',path,request:async url=>{
+    assert.equal(url.searchParams.get('overwrite'),'false');
+    assert.equal(url.searchParams.get('path'),path);
+    return response;
+  }});
+  assert.equal(await probe(reply(409,'DiskResourceAlreadyExistsError')),true);
+  assert.equal(await probe(reply(409,'DiskUploadFileUrlAlreadyExistsError')),false);
+  assert.equal(await probe(reply(200,null)),false);
+  assert.equal(await probe(reply(403,'ForbiddenError')),false);
+});

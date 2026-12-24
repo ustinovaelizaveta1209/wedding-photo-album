@@ -13,13 +13,14 @@ const hashParams = new URLSearchParams(location.hash.slice(1));
 const token = hashParams.get('album');
 const adminPath = location.hash === '#admin';
 
-async function api<T>(action: string, values: object = {}): Promise<T> {
+async function api<T>(action: string, values: object = {}, signal?: AbortSignal): Promise<T> {
   const session = adminPath ? (await supabase!.auth.getSession()).data.session : null;
   const response = await fetch(`${endpoint}/functions/v1/album`, {
     method: 'POST',
     headers: { apikey: key, 'Content-Type': 'application/json',
       ...(session && { Authorization: `Bearer ${session.access_token}` }) },
     body: JSON.stringify({ action, token, ...values }),
+    signal,
   });
   const result = await response.json();
   if (!response.ok) throw new Error(result.error ?? 'Операция недоступна');
@@ -111,25 +112,42 @@ function Guest() {
   useEffect(() => {
     if (!pending) return;
     let active = true;
+    let checking = false;
     async function refreshTransfers() {
+      if (!active || checking) return;
+      checking = true;
       try {
-        const {items} = await api<{items:{id:string;backup:string;disk_progress:number}[]}>('upload-status',{ids:pending.split(',')});
+        const ids = pending.split(',');
+        const batches = Array.from({length:Math.ceil(ids.length/100)}, (_,index)=>ids.slice(index*100,(index+1)*100));
+        const results = await Promise.all(batches.map(batch=>
+          api<{items:{id:string;backup:string;disk_progress:number}[]}>('upload-status',{ids:batch},AbortSignal.timeout(7000))));
+        const items = results.flatMap(result=>result.items);
         if (!active) return;
         const statuses = new Map(items.map(item=>[item.id,item]));
         setJobs(current=>current.map(job=>{
           if (!job.waiting) return job;
           const status = statuses.get(job.id);
-          if (status?.backup === 'copied') return {...job,waiting:false,state:job.kind === 'video' ? 'Видео отправлено · 100%' : 'Фото отправлено · 100%'};
+          if (status?.backup === 'copied') return {...job,waiting:false,state:'Файл загружен на Яндекс Диск · 100%'};
           if (status?.backup === 'failed') return {...job,waiting:false,state:'Файл принят. Организатор может повторить отправку на Диск.'};
           if (!status) return job;
           const percent = status.backup === 'copying' ? (status.disk_progress ?? 0) : 0;
-          return {...job,state:`Файл принят. Отправляем на Яндекс Диск · ${percent}%`};
+          const state = percent === 99 ? 'Яндекс Диск подтверждает сохранение · 99%' :
+            `Файл принят. Отправляем на Яндекс Диск · ${percent}%`;
+          return {...job,state};
         }));
       } catch { /* The transfer continues on the server while the connection recovers. */ }
+      finally { checking = false; }
     }
     void refreshTransfers();
     const timer = setInterval(refreshTransfers,2000);
-    return () => {active=false;clearInterval(timer);};
+    window.addEventListener('online',refreshTransfers);
+    document.addEventListener('visibilitychange',refreshTransfers);
+    return () => {
+      active=false;
+      clearInterval(timer);
+      window.removeEventListener('online',refreshTransfers);
+      document.removeEventListener('visibilitychange',refreshTransfers);
+    };
   },[pending]);
 
   const update = (id: string, state: string, retry = false, waiting = false) =>
@@ -141,7 +159,7 @@ function Guest() {
       try {
         update(job.id, job.kind === 'video' ? 'Отправляем видео…' : 'Отправляем фото…');
         const result = await uploadToAlbum(job,percent=>update(job.id,`Загружается · ${percent}%`));
-        if (result.backup === 'copied') update(job.id,job.kind === 'video' ? 'Видео отправлено · 100%' : 'Фото отправлено · 100%');
+        if (result.backup === 'copied') update(job.id,'Файл загружен на Яндекс Диск · 100%');
         else update(job.id,'Файл принят. Отправляем на Яндекс Диск · 0%',false,true);
       } catch (e) {
         update(job.id,e instanceof TypeError ? 'Связь прервалась. Повторите загрузку.' : message(e),true);

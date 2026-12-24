@@ -2,22 +2,41 @@ export function diskPath(folder, id, extension) {
   return `disk:/${folder}/${id}.${extension}`;
 }
 
-export async function copyToDisk({ token, path, source, request = fetch, onProgress }) {
-  const response = await request(source);
-  if (!response.ok) throw new Error(`Original HTTP ${response.status}`);
-  await uploadToDisk({ token, path, file: await response.blob(), request, onProgress });
+function uploadTicket(path, overwrite) {
+  const url = new URL('https://cloud-api.yandex.net/v1/disk/resources/upload');
+  url.search = new URLSearchParams({ path, overwrite: String(overwrite) });
+  return url;
 }
 
-export async function uploadToDisk({ token, path, file, request = fetch, onProgress }) {
+async function alreadyExists(response) {
+  if (response.status !== 409) return false;
+  const error = await response.json().catch(() => null);
+  return error?.error === 'DiskResourceAlreadyExistsError';
+}
+
+export async function diskFileExists({ token, path, request = fetch }) {
+  const response = await request(uploadTicket(path, false), {
+    headers: { Authorization: `OAuth ${token}` },
+    signal: AbortSignal.timeout(3500),
+  });
+  return alreadyExists(response);
+}
+
+export async function copyToDisk({ token, path, source, request = fetch, onProgress, overwrite = true }) {
+  const response = await request(source);
+  if (!response.ok) throw new Error(`Original HTTP ${response.status}`);
+  await uploadToDisk({ token, path, file: await response.blob(), request, onProgress, overwrite });
+}
+
+export async function uploadToDisk({ token, path, file, request = fetch, onProgress, overwrite = true }) {
   const authorize = { Authorization: `OAuth ${token}` };
   const directory = new URL('https://cloud-api.yandex.net/v1/disk/resources');
   directory.searchParams.set('path', path.slice(0, path.lastIndexOf('/')));
   const mkdir = await request(directory, { method: 'PUT', headers: authorize });
   if (!mkdir.ok && mkdir.status !== 409) throw new Error(`Disk folder HTTP ${mkdir.status}`);
 
-  const uploadURL = new URL('https://cloud-api.yandex.net/v1/disk/resources/upload');
-  uploadURL.search = new URLSearchParams({ path, overwrite: 'true' });
-  const ticket = await request(uploadURL, { headers: authorize });
+  const ticket = await request(uploadTicket(path, overwrite), { headers: authorize });
+  if (!overwrite && await alreadyExists(ticket)) return;
   if (!ticket.ok) throw new Error(`Disk upload ticket HTTP ${ticket.status}`);
   const { href } = await ticket.json();
   if (new URL(href).protocol !== 'https:') throw new Error('Invalid upload URL');

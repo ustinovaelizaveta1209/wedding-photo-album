@@ -1,5 +1,5 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
-import { copyToDisk, diskPath, uploadToDisk } from "./disk.mjs";
+import { copyToDisk, diskFileExists, diskPath, uploadToDisk } from "./disk.mjs";
 
 const env = Deno.env;
 const db = createClient(env.get("SUPABASE_URL")!, env.get("SUPABASE_SERVICE_ROLE_KEY")!);
@@ -64,6 +64,24 @@ async function removeExpiredUploads() {
   }
 }
 
+async function reconcileDiskTransfers(token: string) {
+  const pending = checked(await db.from("photos").select("id,disk_path,backup,lease")
+    .eq("transient",true).not("disk_path","is",null).in("state",["hidden","approved"])
+    .or("and(backup.eq.copying,disk_progress.eq.99),and(backup.eq.waiting,attempts.gt.0),backup.eq.failed")
+    .order("retry_at",{ascending:false}).limit(8))!;
+
+  await Promise.all(pending.map(async row => {
+    try {
+      if (!await diskFileExists({token,path:row.disk_path})) return;
+      const update = db.from("photos").update({backup:"copied",disk_progress:100,lease:null})
+        .eq("id",row.id).eq("backup",row.backup).in("state",["hidden","approved"]);
+      checked(await (row.lease ? update.eq("lease",row.lease) : update.is("lease",null)));
+    } catch {
+      console.warn("Could not reconcile a Disk transfer");
+    }
+  }));
+}
+
 async function backUp(folder: string) {
   if (!diskToken) return { connected: false };
   const row = checked(await db.rpc("claim_backup"))?.[0];
@@ -74,7 +92,7 @@ async function backUp(folder: string) {
     checked(await db.from("photos").update({ disk_path: path, disk_progress: 0 }).eq("id",row.id).eq("lease",row.lease));
     const filename = `${row.id}.${row.ext}`;
     const source = row.transient ? await signed(filename,incoming) : await signed(`original/${filename}`);
-    await copyToDisk({ token: diskToken, path, source, onProgress: row.transient ? async (percent: number) => {
+    await copyToDisk({ token: diskToken, path, source, overwrite:!row.transient, onProgress: row.transient ? async (percent: number) => {
       try {
         checked(await db.from("photos").update({disk_progress:percent}).eq("id",row.id).eq("lease",row.lease));
       } catch {
@@ -90,6 +108,16 @@ async function backUp(folder: string) {
   }
   checked(await db.from("photos").update(patch).eq("id", row.id).eq("lease", row.lease));
   return { connected: true };
+}
+
+declare const EdgeRuntime: {waitUntil(promise: Promise<unknown>): void};
+
+async function runBackupTick(folder: string) {
+  if (diskToken) await reconcileDiskTransfers(diskToken);
+  await purgeCopied();
+  await removeExpiredUploads();
+  await purgeDeleted();
+  return backUp(folder);
 }
 
 const maxPhotoBytes = 20 * 1024 * 1024;
@@ -188,10 +216,12 @@ Deno.serve(async (req) => {
     if (input.action === "backup") {
       const secret = env.get("BACKUP_WORKER_SECRET");
       if (!secret || req.headers.get("authorization") !== `Bearer ${secret}`) return json({}, 403);
-      await purgeCopied();
-      await removeExpiredUploads();
-      await purgeDeleted();
-      return json(await backUp(disk_folder));
+      const task = runBackupTick(disk_folder);
+      if (typeof EdgeRuntime !== "undefined") {
+        EdgeRuntime.waitUntil(task.catch(() => console.error("Disk worker tick failed")));
+        return json({connected:Boolean(diskToken)});
+      }
+      return json(await task);
     }
 
     const guest = input.token === guest_token;
