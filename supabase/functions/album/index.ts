@@ -174,7 +174,7 @@ Deno.serve(async (req) => {
       if (["hidden","approved"].includes(row.state) && row.backup === "copied") return json({done:true});
       if (row.state !== "pending") return json({error:"Загрузка закрыта"},409);
       try {
-        await uploadToDisk({token:diskToken,path:row.disk_path,file:new Blob([bytes])});
+        await uploadToDisk({token:diskToken,path:row.disk_path,file:new Blob([bytes]),onProgress:undefined});
       } catch (error) {
         const reason = error instanceof Error ? error.message : "";
         console.error("Yandex Disk transfer failed",reason.startsWith("Disk ") ? reason : "network");
