@@ -308,6 +308,7 @@ Deno.serve(async (req) => {
         if (row.state !== "pending" || Date.now() - new Date(row.created_at).getTime() > 45 * 60 * 1000) {
           return json({error:"Срок попытки истёк. Выберите файл заново."},409);
         }
+        if (input.camera === true && photoFormats.has(ext)) return json({ready:true});
         const ticket = checked(await incoming.createSignedUploadUrl(`${id}.${ext}`))!;
         return json(ticket);
       }

@@ -42,7 +42,7 @@ type Job = { id: string; file: File; kind: 'photo' | 'video'; state: string; ret
 
 const message = (error: unknown) => error instanceof Error ? error.message : 'Операция недоступна';
 
-type UploadResult = { accepted?: boolean; backup?: string; path?: string; token?: string; signedUrl?: string };
+type UploadResult = { ready?: boolean; accepted?: boolean; backup?: string; path?: string; token?: string; signedUrl?: string };
 
 function uploadSmallFile(signedUrl: string, file: File, onProgress: (percent: number) => void) {
   return new Promise<void>((resolve,reject) => {
@@ -173,14 +173,15 @@ async function uploadToAlbum(job: Job, onProgress: (percent: number) => void) {
     if (saved?.accepted) return saved;
   }
   const ticket = await api<UploadResult>('reserve-temporary',{
-    id,ext:extension,name:file.name,bytes:file.size,
+    id,ext:extension,name:file.name,bytes:file.size,camera:!video,
   },AbortSignal.timeout(20000));
   if (ticket.accepted) return ticket;
-  if (!ticket.path || !ticket.token) throw new Error('Не удалось подготовить загрузку');
   if (!video) {
+    if (!ticket.ready && !ticket.path) throw new Error('Не удалось подготовить отправку фото');
     await uploadCameraPhoto(job,onProgress);
     return accept();
   }
+  if (!ticket.path || !ticket.token) throw new Error('Не удалось подготовить отправку видео');
 
   if (!job.retry && file.size <= 6_000_000 && ticket.signedUrl) {
     try {
@@ -214,11 +215,50 @@ function diskTransferStatus(kind: Job['kind'], percent: number) {
     `Файл принят. Отправляем ${label} на Яндекс Диск · ${percent}%`;
 }
 
+function useFreshGuestPage(hasFiles: boolean) {
+  useEffect(() => {
+    if (!import.meta.env.PROD || hasFiles) return;
+    let active = true;
+    const controller = new AbortController();
+    async function checkVersion() {
+      const current = document.querySelector<HTMLScriptElement>('script[type="module"][src]');
+      if (!current) return;
+      const lookup = new URL(location.pathname,location.origin);
+      lookup.searchParams.set('check',String(Date.now()));
+      try {
+        const response = await fetch(lookup,{cache:'no-store',signal:controller.signal});
+        if (!response.ok) return;
+        const html = new DOMParser().parseFromString(await response.text(),'text/html');
+        const entry = html.querySelector('script[type="module"][src]')?.getAttribute('src');
+        if (!active || !entry) return;
+        const next = new URL(entry,lookup);
+        if (next.origin !== location.origin || next.href === current.src) return;
+        const destination = new URL(location.href);
+        const version = next.pathname.split('/').pop()!;
+        if (destination.searchParams.get('v') === version) return;
+        destination.searchParams.set('v',version);
+        location.replace(destination);
+      } catch {
+        // A temporary network error shouldn't block the currently loaded page.
+      }
+    }
+    void checkVersion();
+    const onPageShow = (event: PageTransitionEvent) => {if (event.persisted) void checkVersion();};
+    window.addEventListener('pageshow',onPageShow);
+    return () => {
+      active=false;
+      controller.abort();
+      window.removeEventListener('pageshow',onPageShow);
+    };
+  },[hasFiles]);
+}
+
 function Guest() {
   const [album, setAlbum] = useState<GuestData>();
   const [error, setError] = useState('');
   const [jobs, setJobs] = useState<Job[]>([]);
   const [busy, setBusy] = useState(false);
+  useFreshGuestPage(jobs.length > 0);
   useEffect(() => {
     let alive = true;
     async function refresh() {
